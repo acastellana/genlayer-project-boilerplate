@@ -1,6 +1,6 @@
 "use client";
 
-import { http, createConfig } from "wagmi";
+import { http, createConfig, createStorage, noopStorage } from "wagmi";
 import { injected, walletConnect } from "@wagmi/connectors";
 
 const GENLAYER_CHAIN_ID = parseInt(
@@ -29,7 +29,13 @@ export function getWalletConnectProjectId(): string {
   return id;
 }
 
+const storage = createStorage({
+  storage: typeof window !== "undefined" ? window.localStorage : noopStorage,
+});
+
 export const wagmiConfig = createConfig({
+  ssr: true,
+  storage,
   chains: [genlayerChain],
   connectors: [
     // MetaMask (or any injected provider)

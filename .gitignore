@@ -9,6 +9,8 @@
 *.sln
 *.sw?
 .env
+/frontend/.env.local
+/frontend/.env.*.local
 node_modules
 # Python bytecode
 __pycache__/
