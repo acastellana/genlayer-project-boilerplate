@@ -1,20 +1,18 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from "react";
-import {
-  isMetaMaskInstalled,
-  connectMetaMask,
-  switchAccount,
-  getAccounts,
-  getCurrentChainId,
-  isOnGenLayerNetwork,
-  getEthereumProvider,
-  GENLAYER_CHAIN_ID,
-} from "./client";
-import { error, userRejected, warning } from "../utils/toast";
+import React, {
+  createContext,
+  useContext,
+  useMemo,
+  useCallback,
+  type ReactNode,
+} from "react";
+import { useAccount, useConnect, useDisconnect, useSwitchChain, useChainId } from "wagmi";
+import type { Connector } from "wagmi";
 
-// localStorage key for tracking user's disconnect intent
-const DISCONNECT_FLAG = "wallet_disconnected";
+import { genlayerChain, getWalletConnectProjectId } from "./wagmi";
+import { getEthereumProvider } from "./client";
+import { error, userRejected } from "../utils/toast";
 
 export interface WalletState {
   address: string | null;
@@ -23,300 +21,154 @@ export interface WalletState {
   isLoading: boolean;
   isMetaMaskInstalled: boolean;
   isOnCorrectNetwork: boolean;
+  // New (optional): which connector is active (injected / walletConnect)
+  connectorName?: string | null;
 }
 
 interface WalletContextValue extends WalletState {
-  connectWallet: () => Promise<string>;
+  connectWallet: (preferred?: "injected" | "walletconnect") => Promise<string>;
   disconnectWallet: () => void;
   switchWalletAccount: () => Promise<string>;
 }
 
-// Create context with undefined default (will error if used outside Provider)
 const WalletContext = createContext<WalletContextValue | undefined>(undefined);
 
-/**
- * WalletProvider component that manages wallet state and provides it to all children
- * This ensures all components share the same wallet state and react to changes
- */
+function isInjectedInstalled(): boolean {
+  if (typeof window === "undefined") return false;
+  return !!getEthereumProvider();
+}
+
+async function ensureWindowEthereumFromConnector(connector: Connector) {
+  // genlayer-js signs via window.ethereum (per their boilerplate comment).
+  // For WalletConnect, we shim window.ethereum with the connector provider.
+  try {
+    if (typeof window === "undefined") return;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const provider = await (connector as any).getProvider?.();
+    if (provider && typeof provider.request === "function") {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (window as any).ethereum = provider;
+    }
+  } catch {
+    // Best-effort.
+  }
+}
+
 export function WalletProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<WalletState>({
-    address: null,
-    chainId: null,
-    isConnected: false,
-    isLoading: true,
-    isMetaMaskInstalled: false,
-    isOnCorrectNetwork: false,
-  });
+  const { address, isConnected, connector, status } = useAccount();
+  const chainIdNum = useChainId();
+  const { connectAsync, connectors, isPending } = useConnect();
+  const { disconnect } = useDisconnect();
+  const { switchChainAsync } = useSwitchChain();
 
-  // Check MetaMask installation and load account on mount
-  useEffect(() => {
-    const initWallet = async () => {
-      const installed = isMetaMaskInstalled();
+  const chainIdHex = chainIdNum ? `0x${chainIdNum.toString(16)}` : null;
+  const isOnCorrectNetwork = chainIdNum === genlayerChain.id;
 
-      if (!installed) {
-        setState({
-          address: null,
-          chainId: null,
-          isConnected: false,
-          isLoading: false,
-          isMetaMaskInstalled: false,
-          isOnCorrectNetwork: false,
-        });
-        return;
-      }
+  const state: WalletState = useMemo(
+    () => ({
+      address: address || null,
+      chainId: chainIdHex,
+      isConnected,
+      isLoading: status === "reconnecting" || isPending,
+      isMetaMaskInstalled: isInjectedInstalled(),
+      isOnCorrectNetwork,
+      connectorName: connector?.name || null,
+    }),
+    [address, chainIdHex, isConnected, status, isPending, isOnCorrectNetwork, connector]
+  );
 
-      // Check if user intentionally disconnected
-      // If they did, don't auto-reconnect even if MetaMask has permissions
-      if (typeof window !== "undefined") {
-        const wasDisconnected =
-          localStorage.getItem(DISCONNECT_FLAG) === "true";
-
-        if (wasDisconnected) {
-          // User explicitly disconnected, don't auto-reconnect
-          setState({
-            address: null,
-            chainId: null,
-            isConnected: false,
-            isLoading: false,
-            isMetaMaskInstalled: true,
-            isOnCorrectNetwork: false,
-          });
-          return;
-        }
-      }
-
+  const connectWallet = useCallback(
+    async (preferred?: "injected" | "walletconnect") => {
       try {
-        // Get current accounts (without requesting)
-        // This will auto-reconnect if MetaMask has existing permissions
-        // and user didn't explicitly disconnect
-        const accounts = await getAccounts();
-        const chainId = await getCurrentChainId();
-        const correctNetwork = await isOnGenLayerNetwork();
+        // Choose connector
+        const injectedConn = connectors.find((c) => c.id === "injected");
+        const wcConn = connectors.find((c) => c.id === "walletConnect");
 
-        setState({
-          address: accounts[0] || null,
-          chainId,
-          isConnected: accounts.length > 0,
-          isLoading: false,
-          isMetaMaskInstalled: true,
-          isOnCorrectNetwork: correctNetwork,
-        });
-      } catch (error) {
-        console.error("Error initializing wallet:", error);
-        setState({
-          address: null,
-          chainId: null,
-          isConnected: false,
-          isLoading: false,
-          isMetaMaskInstalled: true,
-          isOnCorrectNetwork: false,
-        });
-      }
-    };
+        // If user explicitly requested WC, use it.
+        // Otherwise, prefer injected when available.
+        let chosen: Connector | undefined;
 
-    initWallet();
-  }, []);
+        if (preferred === "walletconnect") {
+          chosen = wcConn;
+        } else if (preferred === "injected") {
+          chosen = injectedConn;
+        } else {
+          // auto
+          chosen = injectedConn || wcConn;
+        }
 
-  // Set up MetaMask event listeners (ONCE for entire app)
-  useEffect(() => {
-    const provider = getEthereumProvider();
-
-    if (!provider) {
-      return;
-    }
-
-    const handleAccountsChanged = async (accounts: string[]) => {
-      const chainId = await getCurrentChainId();
-      const correctNetwork = await isOnGenLayerNetwork();
-
-      // If user connected via MetaMask UI, clear the disconnect flag
-      // This allows future auto-reconnects
-      if (accounts.length > 0 && typeof window !== "undefined") {
-        localStorage.removeItem(DISCONNECT_FLAG);
-      }
-
-      setState((prev) => ({
-        ...prev,
-        address: accounts[0] || null,
-        chainId,
-        isConnected: accounts.length > 0,
-        isOnCorrectNetwork: correctNetwork,
-      }));
-    };
-
-    const handleChainChanged = async (chainId: string) => {
-      // MetaMask recommends reloading the page on chain change
-      // but we'll update state instead for better UX
-      const correctNetwork = parseInt(chainId, 16) === GENLAYER_CHAIN_ID;
-      const accounts = await getAccounts();
-
-      setState((prev) => ({
-        ...prev,
-        chainId,
-        address: accounts[0] || null,
-        isConnected: accounts.length > 0,
-        isOnCorrectNetwork: correctNetwork,
-      }));
-    };
-
-    const handleDisconnect = () => {
-      setState((prev) => ({
-        ...prev,
-        address: null,
-        isConnected: false,
-      }));
-    };
-
-    // Add event listeners
-    provider.on("accountsChanged", handleAccountsChanged);
-    provider.on("chainChanged", handleChainChanged);
-    provider.on("disconnect", handleDisconnect);
-
-    // Cleanup
-    return () => {
-      provider.removeListener("accountsChanged", handleAccountsChanged);
-      provider.removeListener("chainChanged", handleChainChanged);
-      provider.removeListener("disconnect", handleDisconnect);
-    };
-  }, []);
-
-  /**
-   * Connect to MetaMask
-   */
-  const connectWallet = useCallback(async () => {
-    try {
-      setState((prev) => ({ ...prev, isLoading: true }));
-
-      const address = await connectMetaMask();
-      const chainId = await getCurrentChainId();
-      const correctNetwork = await isOnGenLayerNetwork();
-
-      // User is connecting, clear the disconnect flag
-      // This allows auto-reconnect on future page loads
-      if (typeof window !== "undefined") {
-        localStorage.removeItem(DISCONNECT_FLAG);
-      }
-
-      setState({
-        address,
-        chainId,
-        isConnected: true,
-        isLoading: false,
-        isMetaMaskInstalled: true,
-        isOnCorrectNetwork: correctNetwork,
-      });
-
-      return address;
-    } catch (err: any) {
-      console.error("Error connecting wallet:", err);
-      setState((prev) => ({ ...prev, isLoading: false }));
-
-      // Handle specific error types with appropriate toasts
-      if (err.message?.includes("rejected")) {
-        userRejected("Connection cancelled");
-      } else if (err.message?.includes("MetaMask is not installed")) {
-        error("MetaMask not found", {
-          description: "Please install MetaMask to connect your wallet.",
-          action: {
-            label: "Install MetaMask",
-            onClick: () => window.open("https://metamask.io/download/", "_blank")
+        if (chosen?.id === "walletConnect") {
+          const pid = getWalletConnectProjectId();
+          if (!pid) {
+            throw new Error(
+              "Missing NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID in /frontend/.env"
+            );
           }
-        });
-      } else {
-        error("Failed to connect wallet", {
-          description: err.message || "Please check your MetaMask and try again."
-        });
+        }
+
+        if (!chosen) {
+          throw new Error("No wallet connector available");
+        }
+
+        const res = await connectAsync({ connector: chosen });
+        await ensureWindowEthereumFromConnector(chosen);
+
+        // Ensure correct chain
+        if (genlayerChain?.id && res?.chainId !== genlayerChain.id) {
+          await switchChainAsync({ chainId: genlayerChain.id });
+        }
+
+        const addr = res.accounts?.[0];
+        if (!addr) throw new Error("No account selected");
+        return addr;
+      } catch (err: any) {
+        // Normalize common user-reject errors
+        const msg = err?.message || String(err);
+        if (msg.toLowerCase().includes("rejected") || msg.includes("User rejected")) {
+          userRejected("Connection cancelled");
+        } else {
+          error("Failed to connect wallet", { description: msg });
+        }
+        throw err;
       }
+    },
+    [connectAsync, connectors, switchChainAsync]
+  );
 
-      throw err;
-    }
-  }, []);
-
-  /**
-   * Disconnect wallet (clear local state and persist disconnect intent)
-   * Sets a flag in localStorage to prevent auto-reconnect on page refresh
-   */
   const disconnectWallet = useCallback(() => {
-    // Persist user's intent to disconnect
-    // This prevents auto-reconnect on page refresh
-    if (typeof window !== "undefined") {
-      localStorage.setItem(DISCONNECT_FLAG, "true");
-    }
+    disconnect();
+  }, [disconnect]);
 
-    setState((prev) => ({
-      ...prev,
-      address: null,
-      isConnected: false,
-    }));
-  }, []);
-
-  /**
-   * Request user to switch to different MetaMask account
-   * Shows MetaMask account picker even if already connected
-   */
   const switchWalletAccount = useCallback(async () => {
-    try {
-      setState((prev) => ({ ...prev, isLoading: true }));
-
-      // Request account switch via MetaMask picker
-      const newAddress = await switchAccount();
-
-      // Get updated state
-      const chainId = await getCurrentChainId();
-      const correctNetwork = await isOnGenLayerNetwork();
-
-      // Clear disconnect flag - user is actively connecting
-      if (typeof window !== "undefined") {
-        localStorage.removeItem(DISCONNECT_FLAG);
-      }
-
-      // Update state immediately for better UX
-      // accountsChanged event will also fire, but that's okay
-      setState({
-        address: newAddress,
-        chainId,
-        isConnected: true,
-        isLoading: false,
-        isMetaMaskInstalled: true,
-        isOnCorrectNetwork: correctNetwork,
-      });
-
-      return newAddress;
-    } catch (err: any) {
-      console.error("Error switching account:", err);
-      setState((prev) => ({ ...prev, isLoading: false }));
-
-      // Handle specific error types
-      if (err.message?.includes("rejected")) {
-        userRejected("Account switch cancelled");
-      } else {
-        error("Failed to switch account", {
-          description: err.message || "Please try again."
-        });
-      }
-
-      throw err;
+    // WalletConnect doesn't have an account-picker in the same way.
+    // For injected, the user can switch in MetaMask; wagmi will update via events.
+    // We'll force a reconnect for injected to prompt account selection where supported.
+    const injectedConn = connectors.find((c) => c.id === "injected");
+    if (!injectedConn) {
+      throw new Error("Injected wallet not available for account switching");
     }
-  }, []);
+    const res = await connectAsync({ connector: injectedConn });
+    const addr = res.accounts?.[0];
+    if (!addr) throw new Error("No account selected");
+    return addr;
+  }, [connectAsync, connectors]);
 
-  const value: WalletContextValue = {
-    ...state,
-    connectWallet,
-    disconnectWallet,
-    switchWalletAccount,
-  };
+  const value: WalletContextValue = useMemo(
+    () => ({
+      ...state,
+      connectWallet,
+      disconnectWallet,
+      switchWalletAccount,
+    }),
+    [state, connectWallet, disconnectWallet, switchWalletAccount]
+  );
 
   return <WalletContext.Provider value={value}>{children}</WalletContext.Provider>;
 }
 
-/**
- * Custom hook to use wallet context
- * Must be used within a WalletProvider
- */
 export function useWallet() {
-  const context = useContext(WalletContext);
-  if (context === undefined) {
-    throw new Error("useWallet must be used within a WalletProvider");
-  }
-  return context;
+  const ctx = useContext(WalletContext);
+  if (!ctx) throw new Error("useWallet must be used within a WalletProvider");
+  return ctx;
 }

@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "sonner";
+import { WagmiProvider } from "wagmi";
+import { wagmiConfig } from "@/lib/genlayer/wagmi";
 import { WalletProvider } from "@/lib/genlayer/WalletProvider";
 
 export function Providers({ children }: { children: React.ReactNode }) {
@@ -22,9 +24,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <WalletProvider>
-        {children}
-      </WalletProvider>
+      <WagmiProvider config={wagmiConfig}>
+        <WalletProvider>
+          {children}
+        </WalletProvider>
+      </WagmiProvider>
       <Toaster
         position="top-right"
         theme="dark"

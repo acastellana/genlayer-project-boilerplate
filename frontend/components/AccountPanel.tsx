@@ -38,15 +38,11 @@ export function AccountPanel() {
   const [isConnecting, setIsConnecting] = useState(false);
   const [isSwitching, setIsSwitching] = useState(false);
 
-  const handleConnect = async () => {
-    if (!isMetaMaskInstalled) {
-      return;
-    }
-
+  const handleConnect = async (mode?: "injected" | "walletconnect") => {
     try {
       setIsConnecting(true);
       setConnectionError("");
-      await connectWallet();
+      await connectWallet(mode);
       setIsModalOpen(false);
     } catch (err: any) {
       console.error("Failed to connect wallet:", err);
@@ -108,7 +104,7 @@ export function AccountPanel() {
               Connect to GenLayer
             </DialogTitle>
             <DialogDescription>
-              Connect your MetaMask wallet to start betting
+              Connect with MetaMask (desktop) or WalletConnect (mobile)
             </DialogDescription>
           </DialogHeader>
 
@@ -142,15 +138,27 @@ export function AccountPanel() {
               </>
             ) : (
               <>
-                <Button
-                  onClick={handleConnect}
-                  variant="gradient"
-                  className="w-full h-14 text-lg"
-                  disabled={isConnecting}
-                >
-                  <User className="w-5 h-5 mr-2" />
-                  {isConnecting ? "Connecting..." : "Connect MetaMask"}
-                </Button>
+                <div className="grid grid-cols-1 gap-3">
+                  <Button
+                    onClick={() => handleConnect("injected")}
+                    variant="gradient"
+                    className="w-full h-14 text-lg"
+                    disabled={isConnecting}
+                  >
+                    <User className="w-5 h-5 mr-2" />
+                    {isConnecting ? "Connecting..." : "Connect MetaMask"}
+                  </Button>
+
+                  <Button
+                    onClick={() => handleConnect("walletconnect")}
+                    variant="outline"
+                    className="w-full h-14 text-lg"
+                    disabled={isConnecting}
+                  >
+                    <User className="w-5 h-5 mr-2" />
+                    {isConnecting ? "Connecting..." : "Connect WalletConnect"}
+                  </Button>
+                </div>
 
                 {connectionError && (
                   <Alert variant="destructive">
@@ -162,13 +170,9 @@ export function AccountPanel() {
 
                 <div className="p-4 rounded-lg bg-muted/10 border border-muted/20">
                   <p className="text-xs text-muted-foreground">
-                    This will open MetaMask and prompt you to:
+                    MetaMask will prompt you to connect and switch to the GenLayer network.
+                    WalletConnect will open a QR modal so you can connect from mobile.
                   </p>
-                  <ol className="text-xs text-muted-foreground list-decimal list-inside mt-2 space-y-1">
-                    <li>Connect your wallet to this application</li>
-                    <li>Add the GenLayer network to MetaMask</li>
-                    <li>Switch to the GenLayer network</li>
-                  </ol>
                 </div>
               </>
             )}
